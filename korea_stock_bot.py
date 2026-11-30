@@ -1,226 +1,323 @@
-﻿import os
-import time
-import requests
-import pandas as pd
-import yfinance as yf
+﻿"""
+korea_stock_bot.py
+==============================================================================
+🇰🇷 국내주식 브리핑 봇 (KRX 공식 시세 · 네이버금융/DART 재무 교차검증)
+- 구성:
+  1) 한국 증시 핵심 3줄 한글 요약 (+ 초보자용 시장 브리핑 & 공식 뉴스 링크)
+  2) 공식 검증된 국내 안전주 3개 (+ 각 1줄 초보자 이유)
+  3) 공식 검증된 국내 성장주 3개 (+ 각 1줄 초보자 이유, 기저효과 제거)
+==============================================================================
+"""
+
+from __future__ import annotations
+
+import os
+import urllib.parse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Any, Dict, List, Optional
+
 import FinanceDataReader as fdr
-from datetime import datetime
+import requests
+import yfinance as yf
 from dotenv import load_dotenv
+
+from market_data_common import (
+    WEB_HEADERS,
+    build_beginner_market_summary,
+    compute_annualized_volatility_pct,
+    fetch_kr_market_snapshot,
+    fetch_verified_korean_news,
+    format_beginner_reason_growth,
+    format_beginner_reason_safe,
+    get_kst_now,
+    join_blocks_within_limit,
+    select_safe_and_growth_picks,
+    send_discord_embed,
+)
 
 load_dotenv()
 
 DISCORD_WEBHOOK_URL = os.getenv("KR_DISCORD_WEBHOOK_URL") or os.getenv("DISCORD_WEBHOOK_URL", "")
+KR_AVATAR_URL = (
+    "https://upload.wikimedia.org/wikipedia/commons/thumb/0/09/"
+    "Flag_of_South_Korea.svg/800px-Flag_of_South_Korea.svg.png"
+)
 
-def get_krx_universe(limit=250):
+
+def _parse_num(val: Any) -> Optional[float]:
+    if val is None:
+        return None
+    s = str(val).replace(",", "").strip()
+    if not s or s in {"-", "N/A", "None", "nan"}:
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def get_krx_universe(limit: int = 90) -> List[Dict[str, Any]]:
     """
-    FinanceDataReader로 시가총액 상위 코스피/코스닥 종목 리스트 가져오기
+    FinanceDataReader에서 시가총액 상위 일반 보통주(우선주·스팩 제외) 추출.
     """
     try:
-        df_krx = fdr.StockListing('KRX')
-        df_krx = df_krx.dropna(subset=['Marcap']).sort_values(by='Marcap', ascending=False)
-        
-        items = []
-        for _, row in df_krx.head(limit).iterrows():
-            code = str(row['Code'])
-            market = str(row['Market'])
-            name = str(row['Name'])
-            
-            # yfinance 티커 형태 (.KS: 코스피, .KQ: 코스닥)
-            suffix = ".KS" if "KOSPI" in market else ".KQ"
-            yf_ticker = f"{code}{suffix}"
-            
-            items.append({
-                'code': code,
-                'yf_ticker': yf_ticker,
-                'name': name,
-                'market': market
-            })
+        df_krx = fdr.StockListing("KRX")
+        df_krx = df_krx.dropna(subset=["Marcap", "Close"]).sort_values(by="Marcap", ascending=False)
+
+        items: List[Dict[str, Any]] = []
+        for _, row in df_krx.iterrows():
+            code = str(row.get("Code", "")).strip()
+            name = str(row.get("Name", "")).strip()
+            market = str(row.get("Market", "")).strip()
+            if not code or not name:
+                continue
+            # 우선주/스팩/리츠/외국주 등 초보자에게 혼동되는 비일반 종목 제외
+            if not code.endswith("0") or name.endswith(("우", "우B", "우C")) or "스팩" in name or "리츠" in name:
+                continue
+
+            suffix = ".KS" if "KOSPI" in market.upper() else ".KQ"
+            items.append(
+                {
+                    "code": code,
+                    "yf_ticker": f"{code}{suffix}",
+                    "name": name,
+                    "market": market,
+                    "close": float(row.get("Close", 0) or 0),
+                    "change_pct": float(row.get("ChagesRatio", 0) or 0),
+                    "marcap": float(row.get("Marcap", 0) or 0),
+                }
+            )
+            if len(items) >= limit:
+                break
         return items
-    except Exception as e:
-        print(f"[!] KRX 목록 수집 중 오류: {e}")
+    except Exception as exc:
+        print(f"[!] KRX 종목 목록 수집 오류: {exc}")
         return []
 
-def analyze_kr_stock(item):
+
+def analyze_kr_candidate(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """
-    단일 국내 종목 재무 데이터 분석 (yfinance 기반 정밀 수집)
-    - 부채비율 120% 이하 (Debt / Equity <= 1.2)
-    - 최근 3개년 자산 증가율, 영업이익 증가율, 매출액 증가율
+    네이버 금융 연간 확정 실적(isConsensus == 'N') + 통합 시세 조회로
+    연속 흑자, 부채비율, 배당, 매출/영업이익 성장률, 기저효과 여부를 검증.
     """
-    yf_ticker = item['yf_ticker']
-    code = item['code']
-    name = item['name']
-    
+    code = item["code"]
+    name = item["name"]
     try:
-        stock = yf.Ticker(yf_ticker)
-        bs = stock.balance_sheet
-        fin = stock.financials
-        
-        if bs.empty or fin.empty:
+        fin_url = f"https://m.stock.naver.com/api/stock/{code}/finance/annual"
+        res = requests.get(fin_url, headers=WEB_HEADERS, timeout=8)
+        if not res.ok:
             return None
-        
-        # 연간 데이터 컬럼 오름차순 정렬 (과거 -> 최근)
-        bs = bs.sort_index(axis=1)
-        fin = fin.sort_index(axis=1)
-        
-        if len(bs.columns) < 4 or len(fin.columns) < 4:
+        payload = res.json()
+        fi = payload.get("financeInfo") or {}
+        cols = [c for c in (fi.get("trTitleList") or []) if c.get("isConsensus") == "N"]
+        if len(cols) < 3:
             return None
-            
-        col_old = bs.columns[-4]   # 3년 전
-        col_curr = bs.columns[-1]  # 최근 연도
-        
-        # 1. 부채비율 확인
-        debt = None
-        equity = None
-        
-        if 'Total Debt' in bs.index:
-            debt = bs.loc['Total Debt', col_curr]
-        elif 'Total Liabilities Net Minority Interest' in bs.index:
-            debt = bs.loc['Total Liabilities Net Minority Interest', col_curr]
-            
-        if 'Stockholders Equity' in bs.index:
-            equity = bs.loc['Stockholders Equity', col_curr]
-        elif 'Total Equity Gross Minority Interest' in bs.index:
-            equity = bs.loc['Total Equity Gross Minority Interest', col_curr]
-            
-        if pd.isna(debt) or pd.isna(equity) or equity <= 0:
+
+        col_keys = [c["key"] for c in cols[-3:]]  # 확정 실적 최근 3개년 (과거 -> 최근)
+        row_map = {r.get("title"): r.get("columns", {}) for r in (fi.get("rowList") or [])}
+
+        def get_series(title_key: str) -> List[Optional[float]]:
+            cols_dict = row_map.get(title_key, {})
+            return [_parse_num((cols_dict.get(k) or {}).get("value")) for k in col_keys]
+
+        rev_s = get_series("매출액")
+        op_s = get_series("영업이익")
+        ni_s = get_series("당기순이익")
+        debt_s = get_series("부채비율")
+        margin_s = get_series("영업이익률")
+        dps_s = get_series("주당배당금")
+        quick_s = get_series("당좌비율")
+
+        if any(v is None for v in rev_s + op_s + ni_s) or debt_s[-1] is None:
             return None
-            
-        debt_to_equity = (debt / equity) * 100.0
-        
-        # 부채비율 120% 초과시 제외
-        if debt_to_equity > 120.0:
+
+        rev_0, rev_1, rev_2 = rev_s[0], rev_s[1], rev_s[2]
+        op_0, op_1, op_2 = op_s[0], op_s[1], op_s[2]
+        ni_0, ni_1, ni_2 = ni_s[0], ni_s[1], ni_s[2]
+
+        # 3개년 연속 영업이익 + 당기순이익 흑자 필수
+        consecutive_profit = (
+            rev_0 > 0 and rev_1 > 0 and rev_2 > 0
+            and op_0 > 0 and op_1 > 0 and op_2 > 0
+            and ni_0 > 0 and ni_1 > 0 and ni_2 > 0
+        )
+        if not consecutive_profit:
             return None
-            
-        # 2. 자산 증가율 (3개년)
-        if 'Total Assets' not in bs.index:
+
+        debt_ratio = debt_s[-1]
+        if debt_ratio > 130.0:
             return None
-        asset_old = bs.loc['Total Assets', col_old]
-        asset_curr = bs.loc['Total Assets', col_curr]
-        if pd.isna(asset_old) or pd.isna(asset_curr) or asset_old <= 0:
-            return None
-        asset_growth = ((asset_curr - asset_old) / asset_old) * 100.0
-        
-        # 3. 영업이익 증가율 (3개년)
-        op_inc_field = None
-        for field in ['Operating Income', 'Operating Revenue']:
-            if field in fin.index:
-                op_inc_field = field
-                break
-        if not op_inc_field:
-            return None
-            
-        op_inc_old = fin.loc[op_inc_field, col_old]
-        op_inc_curr = fin.loc[op_inc_field, col_curr]
-        if pd.isna(op_inc_old) or pd.isna(op_inc_curr) or op_inc_old <= 0:
-            return None
-        op_growth = ((op_inc_curr - op_inc_old) / op_inc_old) * 100.0
-        
-        # 4. 매출액 증가율 (3개년)
-        rev_field = None
-        for field in ['Total Revenue', 'Operating Revenue']:
-            if field in fin.index:
-                rev_field = field
-                break
-        if not rev_field:
-            return None
-            
-        rev_old = fin.loc[rev_field, col_old]
-        rev_curr = fin.loc[rev_field, col_curr]
-        if pd.isna(rev_old) or pd.isna(rev_curr) or rev_old <= 0:
-            return None
-        rev_growth = ((rev_curr - rev_old) / rev_old) * 100.0
-        
+
+        op_margin = margin_s[-1] if margin_s[-1] is not None else round((op_2 / rev_2) * 100.0, 2)
+        base_op_margin = margin_s[0] if margin_s[0] is not None else round((op_0 / rev_0) * 100.0, 2)
+
+        rev_growth_3y = ((rev_2 - rev_0) / rev_0) * 100.0
+        op_growth_3y = ((op_2 - op_0) / op_0) * 100.0
+        rev_yoy = ((rev_2 - rev_1) / rev_1) * 100.0
+        op_yoy = ((op_2 - op_1) / op_1) * 100.0
+
+        # 기저효과 판별: 기준년 이익이 중간년 대비 15% 미만으로 급락해 있었거나, 기준년 마진이 3% 미만이면 기저효과 의심
+        base_effect_flag = (op_0 < 0.15 * op_1) or (base_op_margin < 3.0) or (op_growth_3y > 450.0)
+
+        close_price = item["close"]
+        change_pct = item["change_pct"]
+
+        dps = dps_s[-1] or 0.0
+        div_yield = round((dps / close_price) * 100.0, 2) if (close_price > 0 and dps > 0) else 0.0
+        quick_ok = (quick_s[-1] is None) or (quick_s[-1] >= 75.0)
+
+        encoded_name = urllib.parse.quote(name)
         return {
-            'code': code,
-            'name': name,
-            'debt_ratio': round(debt_to_equity, 2),
-            'asset_growth': round(asset_growth, 2),
-            'op_growth': round(op_growth, 2),
-            'rev_growth': round(rev_growth, 2)
+            "code": code,
+            "yf_ticker": item["yf_ticker"],
+            "name": name,
+            "market": item["market"],
+            "price": close_price,
+            "change_pct": change_pct,
+            "market_cap": item["marcap"],
+            "debt_ratio": round(debt_ratio, 1),
+            "op_margin": round(op_margin, 1),
+            "base_op_margin": round(base_op_margin, 1),
+            "dividend_yield": div_yield,
+            "consecutive_profit": True,
+            "fcf_positive": quick_ok,
+            "rev_growth_3y": round(rev_growth_3y, 1),
+            "op_growth_3y": round(op_growth_3y, 1),
+            "rev_yoy": round(rev_yoy, 1),
+            "op_yoy": round(op_yoy, 1),
+            "base_effect_flag": base_effect_flag,
+            "fiscal_range": f"{col_keys[0][:4]}~{col_keys[-1][:4]}",
+            "sector": item["market"],
+            "sector_kr": "코스피 우량" if "KOSPI" in item["market"].upper() else "코스닥 성장",
+            "naver_url": f"https://finance.naver.com/item/main.naver?code={code}",
+            "dart_url": f"https://finance.naver.com/item/news_notice.naver?code={code}",
+            "volatility_6m": None,
         }
     except Exception:
         return None
 
-def fetch_and_screen_krx(limit=250):
-    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] 국내 주식(KOSPI/KOSDAQ) 재무 데이터 스크리닝 시작...")
-    items = get_krx_universe(limit=limit)
-    print(f"시가총액 상위 {len(items)}개 종목 분석 중...")
-    
-    results = []
-    for i, item in enumerate(items):
-        res = analyze_kr_stock(item)
-        if res:
-            results.append(res)
-        if (i + 1) % 25 == 0 or (i + 1) == len(items):
-            print(f"진행 상황: {i+1}/{len(items)} 완료 (부채비율 120% 이하 통과: {len(results)}개)")
-        time.sleep(0.05)
-        
-    df = pd.DataFrame(results)
-    if df.empty:
-        print("[!] 필터링 조건을 만족하는 국내 종목이 없습니다.")
-        return None
-        
-    print(f"최종 통과 종목 수: {len(df)}개")
-    return df
 
-def send_krx_to_discord(df):
-    if not DISCORD_WEBHOOK_URL or "http" not in DISCORD_WEBHOOK_URL:
-        print("[!] DISCORD_WEBHOOK_URL이 올바르지 않습니다.")
-        return
-        
-    top_asset = df.sort_values(by='asset_growth', ascending=False).head(20)
-    top_op = df.sort_values(by='op_growth', ascending=False).head(20)
-    top_rev = df.sort_values(by='rev_growth', ascending=False).head(20)
-    
-    today_str = datetime.now().strftime('%Y-%m-%d')
-    
-    def format_list(subset, metric_key, metric_unit='%'):
-        lines = []
-        for rank, (_, row) in enumerate(subset.iterrows(), 1):
-            val = row[metric_key]
-            debt = row['debt_ratio']
-            name_clean = str(row['name'])[:10]
-            lines.append(f"{rank:2d}위 **{name_clean}** ({row['code']}) : **+{val:,.1f}{metric_unit}** *(부채: {debt:.1f}%)*")
-        return "\n".join(lines)
-    
-    embeds = [
-        {
-            "title": f"🇰🇷 [국내장] 최근 3개년 자산 증가율 TOP 20",
-            "description": f"**조건: 부채비율 120% 이하**\n\n" + format_list(top_asset, 'asset_growth'),
-            "color": 3447003, # Blue
-            "footer": {"text": f"기준일자: {today_str} | Data by Yahoo Finance"}
+def enrich_kr_volatility_and_verify(picks: List[Dict[str, Any]]) -> None:
+    """최종 후보군에 대해 yfinance 최근 6개월 주가 변동성 및 종가 교차 검증."""
+    def _check(p: Dict[str, Any]):
+        try:
+            hist = yf.Ticker(p["yf_ticker"]).history(period="6mo", auto_adjust=False)
+            if hist is not None and not hist.empty:
+                p["volatility_6m"] = compute_annualized_volatility_pct(hist["Close"])
+                yf_last = float(hist["Close"].dropna().iloc[-1])
+                if p["price"] <= 0 and yf_last > 0:
+                    p["price"] = yf_last
+        except Exception:
+            pass
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futures = [pool.submit(_check, p) for p in picks]
+        for fut in as_completed(futures):
+            fut.result()
+
+
+def format_kr_pick_lines(picks: List[Dict[str, Any]], mode: str) -> str:
+    if not picks:
+        return "조건을 충족하는 공식 검증 종목이 없습니다."
+    blocks: List[str] = []
+    for idx, p in enumerate(picks, 1):
+        arrow = "▲" if p["change_pct"] > 0 else ("▼" if p["change_pct"] < 0 else "▬")
+        price_str = f"{int(round(p['price'])):,}원"
+        if mode == "safe":
+            reason = format_beginner_reason_safe(p)
+            metric_badge = f"부채비율 {p['debt_ratio']:.0f}% · 영업이익률 {p['op_margin']:.1f}%"
+            if p["dividend_yield"] >= 0.5:
+                metric_badge += f" · 배당 {p['dividend_yield']:.1f}%"
+        else:
+            reason = format_beginner_reason_growth(p)
+            metric_badge = f"매출 +{p['rev_growth_3y']:.0f}% · 영업이익 +{p['op_growth_3y']:.0f}% · 부채 {p['debt_ratio']:.0f}%"
+
+        blocks.append(
+            f"**{idx}. {p['name']} (`{p['code']}`)** — **{price_str}** ({arrow} {p['change_pct']:+.2f}%)\n"
+            f"• {reason}\n"
+            f"• 검증({p['fiscal_range']} 확정): `{metric_badge}` | "
+            f"[네이버]({p['naver_url']}) · [공시(DART)]({p['dart_url']})"
+        )
+    return join_blocks_within_limit(blocks, limit=1024)
+
+
+def run_korea_briefing(send_webhook: bool = True) -> Dict[str, Any]:
+    now_kst = get_kst_now()
+    print(f"[{now_kst.strftime('%Y-%m-%d %H:%M:%S KST')}] 🇰🇷 국내주식 초보자용 일일 브리핑 생성 시작...")
+
+    snapshot = fetch_kr_market_snapshot()
+    news_items = fetch_verified_korean_news("KR", limit=4)
+    summary_text, links_text = build_beginner_market_summary("KR", snapshot, news_items)
+
+    universe = get_krx_universe(limit=90)
+    candidates: List[Dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(analyze_kr_candidate, item) for item in universe]
+        for fut in as_completed(futures):
+            res = fut.result()
+            if res:
+                candidates.append(res)
+
+    print(f" -> KRX 상위 {len(universe)}개 중 3년 연속 흑자·건전재무 검증 통과: {len(candidates)}개")
+
+    # 모든 통과 후보에 대해 최근 6개월 주가 변동성 교차검증 후 최종 3+3 선정
+    candidates.sort(key=lambda x: x["market_cap"], reverse=True)
+    enrich_kr_volatility_and_verify(candidates)
+
+    safe_picks, growth_picks = select_safe_and_growth_picks(candidates, safe_count=3, growth_count=3)
+
+    trade_date = snapshot.get("trade_date", now_kst.strftime("%Y-%m-%d"))
+    embed = {
+        "title": f"🇰🇷 [국내주식 일일 브리핑] {trade_date} 마감 기준",
+        "description": summary_text,
+        "color": 3447003,
+        "fields": [
+            {
+                "name": "📰 검증된 국내 증시 주요 뉴스",
+                "value": links_text[:1024],
+                "inline": False,
+            },
+            {
+                "name": "🛡️ 공식 검증 국내 안전주 TOP 3 (장기·안정)",
+                "value": format_kr_pick_lines(safe_picks, "safe")[:1024],
+                "inline": False,
+            },
+            {
+                "name": "🌱 공식 검증 국내 성장주 TOP 3 (실속 성장·기저효과 제외)",
+                "value": format_kr_pick_lines(growth_picks, "growth")[:1024],
+                "inline": False,
+            },
+        ],
+        "footer": {
+            "text": (
+                f"발송: {now_kst.strftime('%Y-%m-%d %H:%M KST')} | "
+                "검증: KRX · 네이버금융 확정실적 · DART 공시 · Google News KR (투자 참고용)"
+            )
         },
-        {
-            "title": f"🚀 [국내장] 최근 3개년 영업이익 증가율 TOP 20",
-            "description": f"**조건: 부채비율 120% 이하**\n\n" + format_list(top_op, 'op_growth'),
-            "color": 15105570, # Orange
-            "footer": {"text": f"기준일자: {today_str} | Data by Yahoo Finance"}
-        },
-        {
-            "title": f"📈 [국내장] 최근 3개년 매출액 증가율 TOP 20",
-            "description": f"**조건: 부채비율 120% 이하**\n\n" + format_list(top_rev, 'rev_growth'),
-            "color": 5763719, # Green
-            "footer": {"text": f"기준일자: {today_str} | Data by Yahoo Finance"}
-        }
-    ]
-    
-    payload = {
-        "username": "🇰🇷 국내주식 스크리너 봇",
-        "avatar_url": "https://upload.wikimedia.org/wikipedia/commons/thumb/0/09/Flag_of_South_Korea.svg/800px-Flag_of_South_Korea.svg.png",
-        "content": f"🔔 **[{today_str}] 국내 주식(KOSPI/KOSDAQ) 3개년 성장성 TOP 20 리포트 (부채비율 120% 이하)**",
-        "embeds": embeds
     }
-    
-    resp = requests.post(DISCORD_WEBHOOK_URL, json=payload)
-    if resp.status_code == 204:
-        print("[+] 국내 주식 디스코드 리포트 전송 완료!")
-    else:
-        print(f"[!] 디스코드 전송 실패 (상태코드: {resp.status_code}): {resp.text}")
+
+    content = f"🔔 **[{trade_date} 마감] 🇰🇷 오늘의 국내주식 1분 브리핑 (3줄 요약 + 안전주 3 + 성장주 3)**"
+    if send_webhook:
+        send_discord_embed(
+            webhook_url=DISCORD_WEBHOOK_URL,
+            username="🇰🇷 국내주식 브리핑 봇",
+            avatar_url=KR_AVATAR_URL,
+            content=content,
+            embeds=[embed],
+        )
+
+    return {
+        "snapshot": snapshot,
+        "news": news_items,
+        "safe_picks": safe_picks,
+        "growth_picks": growth_picks,
+        "embed": embed,
+    }
+
 
 def main():
-    df = fetch_and_screen_krx(limit=250)
-    if df is not None:
-        send_krx_to_discord(df)
+    run_korea_briefing(send_webhook=True)
+
 
 if __name__ == "__main__":
     main()

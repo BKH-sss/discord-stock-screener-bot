@@ -1,10 +1,9 @@
-﻿name: Daily 9AM Stock News Notification
+﻿name: Daily 9AM Stock News Notification (Manual Only)
 
 on:
-  schedule:
-    # 매일 한국 시간 아침 9시 (09:00 KST = UTC 00:00)
-    - cron: '0 0 * * *'
-  workflow_dispatch: # 수동 테스트 실행 버튼
+  # 통합 일일 브리핑(daily_stock_report.yml)에 한국어 3줄 요약 및 검증 뉴스가 포함되므로
+  # 중복 발송 방지를 위해 자동 스케줄은 비활성화하고 수동 실행만 유지합니다.
+  workflow_dispatch:
 
 jobs:
   stock_news:
