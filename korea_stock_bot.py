@@ -58,37 +58,79 @@ def _parse_num(val: Any) -> Optional[float]:
 
 def get_krx_universe(limit: int = 90) -> List[Dict[str, Any]]:
     """
-    FinanceDataReader에서 시가총액 상위 일반 보통주(우선주·스팩 제외) 추출.
+    1차: 네이버 금융 시가총액 순위 API (KOSPI + KOSDAQ, GitHub Actions 해외 IP 차단 없음)
+    2차: FinanceDataReader KRX 폴백
+    우선주·스팩·리츠 제외 일반 보통주만 추출.
     """
+    items: List[Dict[str, Any]] = []
+    seen = set()
+
+    for mkt_key, mkt_label, suffix, page_size in (
+        ("KOSPI", "KOSPI", ".KS", 70),
+        ("KOSDAQ", "KOSDAQ", ".KQ", 40),
+    ):
+        try:
+            url = f"https://m.stock.naver.com/api/stocks/marketValue/{mkt_key}?page=1&pageSize={page_size}"
+            resp = requests.get(url, headers=WEB_HEADERS, timeout=10)
+            if not resp.ok:
+                continue
+            for row in resp.json().get("stocks", []):
+                code = str(row.get("itemCode", "")).strip()
+                name = str(row.get("stockName", "")).strip()
+                if not code or not name or code in seen:
+                    continue
+                if not code.endswith("0") or name.endswith(("우", "우B", "우C")) or "스팩" in name or "리츠" in name:
+                    continue
+                close_p = _parse_num(row.get("closePrice")) or 0.0
+                chg_pct = _parse_num(row.get("fluctuationsRatio")) or 0.0
+                # marketValue는 억원 단위 문자열 -> 원 단위로 변환
+                marcap_eok = _parse_num(row.get("marketValue")) or 0.0
+                seen.add(code)
+                items.append(
+                    {
+                        "code": code,
+                        "yf_ticker": f"{code}{suffix}",
+                        "name": name,
+                        "market": mkt_label,
+                        "close": close_p,
+                        "change_pct": chg_pct,
+                        "marcap": marcap_eok * 1e8,
+                    }
+                )
+        except Exception as exc:
+            print(f"[!] 네이버 시총 목록 수집 오류 ({mkt_key}): {exc}")
+
+    if items:
+        items.sort(key=lambda x: x["marcap"], reverse=True)
+        return items[:limit]
+
     try:
         df_krx = fdr.StockListing("KRX")
-        df_krx = df_krx.dropna(subset=["Marcap", "Close"]).sort_values(by="Marcap", ascending=False)
-
-        items: List[Dict[str, Any]] = []
-        for _, row in df_krx.iterrows():
-            code = str(row.get("Code", "")).strip()
-            name = str(row.get("Name", "")).strip()
-            market = str(row.get("Market", "")).strip()
-            if not code or not name:
-                continue
-            # 우선주/스팩/리츠/외국주 등 초보자에게 혼동되는 비일반 종목 제외
-            if not code.endswith("0") or name.endswith(("우", "우B", "우C")) or "스팩" in name or "리츠" in name:
-                continue
-
-            suffix = ".KS" if "KOSPI" in market.upper() else ".KQ"
-            items.append(
-                {
-                    "code": code,
-                    "yf_ticker": f"{code}{suffix}",
-                    "name": name,
-                    "market": market,
-                    "close": float(row.get("Close", 0) or 0),
-                    "change_pct": float(row.get("ChagesRatio", 0) or 0),
-                    "marcap": float(row.get("Marcap", 0) or 0),
-                }
-            )
-            if len(items) >= limit:
-                break
+        if df_krx is not None and not df_krx.empty:
+            df_krx = df_krx.dropna(subset=["Marcap", "Close"]).sort_values(by="Marcap", ascending=False)
+            for _, row in df_krx.iterrows():
+                code = str(row.get("Code", "")).strip()
+                name = str(row.get("Name", "")).strip()
+                market = str(row.get("Market", "")).strip()
+                if not code or not name or code in seen:
+                    continue
+                if not code.endswith("0") or name.endswith(("우", "우B", "우C")) or "스팩" in name or "리츠" in name:
+                    continue
+                suffix = ".KS" if "KOSPI" in market.upper() else ".KQ"
+                seen.add(code)
+                items.append(
+                    {
+                        "code": code,
+                        "yf_ticker": f"{code}{suffix}",
+                        "name": name,
+                        "market": market,
+                        "close": float(row.get("Close", 0) or 0),
+                        "change_pct": float(row.get("ChagesRatio", 0) or 0),
+                        "marcap": float(row.get("Marcap", 0) or 0),
+                    }
+                )
+                if len(items) >= limit:
+                    break
         return items
     except Exception as exc:
         print(f"[!] KRX 종목 목록 수집 오류: {exc}")
@@ -267,8 +309,10 @@ def run_korea_briefing(send_webhook: bool = True) -> Dict[str, Any]:
     safe_picks, growth_picks = select_safe_and_growth_picks(candidates, safe_count=3, growth_count=3)
 
     trade_date = snapshot.get("trade_date", now_kst.strftime("%Y-%m-%d"))
+    kp_status = str((snapshot.get("kospi") or {}).get("market_status", "CLOSE")).upper()
+    status_label = "장중 기준" if kp_status == "OPEN" else "마감 기준"
     embed = {
-        "title": f"🇰🇷 [국내주식 일일 브리핑] {trade_date} 마감 기준",
+        "title": f"🇰🇷 [국내주식 일일 브리핑] {trade_date} {status_label}",
         "description": summary_text,
         "color": 3447003,
         "fields": [
@@ -296,7 +340,7 @@ def run_korea_briefing(send_webhook: bool = True) -> Dict[str, Any]:
         },
     }
 
-    content = f"🔔 **[{trade_date} 마감] 🇰🇷 오늘의 국내주식 1분 브리핑 (3줄 요약 + 안전주 3 + 성장주 3)**"
+    content = f"🔔 **[{trade_date} {status_label}] 🇰🇷 오늘의 국내주식 1분 브리핑 (3줄 요약 + 안전주 3 + 성장주 3)**"
     if send_webhook:
         send_discord_embed(
             webhook_url=DISCORD_WEBHOOK_URL,
